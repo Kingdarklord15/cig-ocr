@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Read it aloud</title>
+<style>
+  :root { --paper:#f3f5f1; --card:#fff; --ink:#17231d; --soft:#56645c; --line:#cfd7d0; --go:#0b6b4b; --on:#fff; --mark:#ffe27a; --markink:#17231d; --bad:#a3271d }
+  @media (prefers-color-scheme: dark) { :root { --paper:#121815; --card:#1b2420; --ink:#e8efea; --soft:#a0afa6; --line:#35423b; --go:#5cd0a2; --on:#0d1a14; --bad:#ff9d92 } }
+  * { box-sizing:border-box }
+  body { margin:0; background:var(--paper); color:var(--ink); font:17px/1.55 system-ui, sans-serif }
+  main { max-width:1000px; margin:auto; padding:24px 16px 64px }
+  h1 { font-size:1.7rem; line-height:1.2; margin:0 0 20px; letter-spacing:-.01em }
+  .cols { display:grid; gap:20px }
+  @media (min-width:800px) { .cols { grid-template-columns:minmax(0,2fr) minmax(0,3fr); align-items:start } }
+  .drop { display:grid; place-items:center; text-align:center; min-height:200px; padding:16px; border:2px dashed var(--line); border-radius:12px; background:var(--card); cursor:pointer; color:var(--soft) }
+  .drop.over, .drop:focus-within { border-color:var(--go) }
+  .drop b { color:var(--go); display:block; font-size:1.1rem }
+  .drop img { max-width:100%; max-height:420px; border-radius:6px; display:block }
+  .drop input { position:absolute; opacity:0; width:1px; height:1px }
+  #text { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:18px; min-height:200px; font-size:1.15rem; white-space:pre-wrap; overflow-wrap:anywhere }
+  #text.empty { color:var(--soft); font-size:1rem }
+  #text span { cursor:pointer; border-radius:3px }
+  #text span.now { background:var(--mark); color:var(--markink) }
+  #text[contenteditable=true] { outline:2px solid var(--go) }
+  .bar { display:flex; flex-wrap:wrap; gap:10px; margin:14px 0 }
+  button, select { font:inherit; min-height:44px; padding:0 16px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--ink) }
+  button { cursor:pointer } button.go { background:var(--go); border-color:var(--go); color:var(--on); font-weight:600 }
+  button:disabled { opacity:.45; cursor:default }
+  :focus-visible { outline:3px solid var(--go); outline-offset:2px }
+  label.set { display:flex; align-items:center; gap:8px; color:var(--soft) }
+  label.set select { max-width:210px; color:var(--ink) } input[type=range] { accent-color:var(--go) }
+  #status { min-height:1.6em; margin:0; color:var(--soft) } #status.bad { color:var(--bad) }
+</style>
+<main>
+  <h1>Turn a photo of text into speech</h1>
+  <div class="cols">
+    <label class="drop" id="drop">
+      <input type="file" id="file" accept="image/*">
+      <span id="hint"><b>Choose a photo</b>or drop or paste an image here</span>
+      <img id="preview" alt="The image being read" hidden>
+    </label>
+    <section>
+      <div id="text" class="empty">The text in your photo will appear here.</div>
+      <div class="bar">
+        <button class="go" id="play" disabled>Listen</button>
+        <button id="stop" disabled>Stop</button>
+        <button id="edit" disabled>Edit</button>
+        <button id="copy" disabled>Copy</button>
+      </div>
+      <div class="bar">
+        <label class="set">Voice <select id="voice"></select></label>
+        <label class="set">Speed <input type="range" id="rate" min="0.5" max="2" step="0.1" value="1"></label>
+      </div>
+      <p id="status" role="status"></p>
+    </section>
+  </div>
+</main>
+<script>
+const $ = id => document.getElementById(id), box = $("text"), synth = window.speechSynthesis;
+let spans = [], at = 0, state = "idle", turn = 0, request = 0, shown;
+
+const say = (msg, bad) => { $("status").textContent = msg; $("status").className = bad ? "bad" : ""; };
+function setState(s) {
+  state = s;
+  $("play").textContent = { idle: "Listen", playing: "Pause", paused: "Continue" }[s];
+  $("stop").disabled = s === "idle";
+  if (s === "idle") spans.forEach(x => x.classList.remove("now"));
+}
+function show(text) {
+  halt();
+  box.className = text ? "" : "empty";
+  box.textContent = "";
+  spans = [];
+  // one span per sentence: speaks reliably, highlights, and can be tapped to start from
+  for (const part of text.match(/[^.!?\n]+(?:[.!?](?![\s"')\]])[^.!?\n]*)*[.!?]*["')\]]*\s*|[.!?\s]+/g) || []) {
+    const s = document.createElement("span");
+    s.textContent = part;
+    if (/[\p{L}\p{N}]/u.test(part)) { const n = spans.push(s) - 1; s.onclick = () => { if (box.contentEditable !== "true") from(n); }; }
+    box.append(s);
+  }
+  if (!text) box.textContent = "No text found. Try a sharper, closer photo with even light.";
+  for (const id of ["edit", "copy"]) $(id).disabled = !text;
+  $("play").disabled = !spans.length || !synth;
+}
+function halt() { turn++; synth?.cancel(); setState("idle"); }
+function from(n) {
+  if (!synth) return;
+  halt(); at = n; next(turn);
+}
+function next(mine) {
+  if (mine !== turn) return;
+  if (at >= spans.length) return setState("idle");
+  setState("playing");
+  spans.forEach((x, i) => x.classList.toggle("now", i === at));
+  spans[at].scrollIntoView({ block: "nearest" });
+  const u = new SpeechSynthesisUtterance(spans[at].textContent.trim());
+  const v = synth.getVoices().find(v => v.voiceURI === $("voice").value);
+  if (v) { u.voice = v; u.lang = v.lang; } else u.lang = "en";
+  u.rate = +$("rate").value;
+  u.onend = () => { if (mine === turn) { at++; next(mine); } };
+  u.onerror = e => { if (mine === turn) { setState("idle"); say("This browser couldn't speak the text (" + e.error + ").", true); } };
+  window.current = u; // keeps some browsers from dropping it mid-sentence
+  synth.speak(u);
+}
+// Pausing restarts the current sentence, because Android browsers ignore speechSynthesis.pause()
+$("play").onclick = () => {
+  if (state === "playing") { const n = at; turn++; synth.cancel(); at = n; setState("paused"); }
+  else if (state === "paused") from(at); else from(0);
+};
+$("stop").onclick = halt;
+$("rate").onchange = $("voice").onchange = () => { if (state === "playing") from(at); };
+$("copy").onclick = async () => {
+  try { await navigator.clipboard.writeText(box.innerText); say("Copied."); }
+  catch { getSelection().selectAllChildren(box); say("Text selected. Use your device's copy command."); }
+};
+$("edit").onclick = () => {
+  if (box.contentEditable === "true") { const t = box.innerText.trim(); box.contentEditable = "false"; $("edit").textContent = "Edit"; show(t); }
+  else { halt(); box.contentEditable = "true"; $("edit").textContent = "Done"; $("play").disabled = true; box.focus(); }
+};
+function voices() {
+  const all = synth.getVoices(), keep = $("voice").value;
+  const en = all.filter(v => /^en/i.test(v.lang)).sort((a, b) => /IN/.test(b.lang) - /IN/.test(a.lang));
+  $("voice").replaceChildren(...(en.length ? en : all).map(v => new Option(v.name, v.voiceURI)));
+  if (!all.length) $("voice").append(new Option("Default", ""));
+  if (keep) $("voice").value = keep;
+}
+if (synth) { voices(); synth.onvoiceschanged = voices; } else say("This browser has no speech voices, but reading text still works.", true);
+
+async function load(file) {
+  if (!file) return;
+  const mine = ++request;
+  if (box.contentEditable === "true") { box.contentEditable = "false"; $("edit").textContent = "Edit"; }
+  halt();
+  URL.revokeObjectURL(shown);
+  $("preview").src = shown = URL.createObjectURL(file); $("preview").hidden = false; $("hint").hidden = true;
+  for (const id of ["play", "edit", "copy"]) $(id).disabled = true;
+  box.className = "empty"; box.textContent = "Reading…"; say("");
+  const form = new FormData(); form.append("image", file);
+  try {
+    const res = await fetch("read", { method: "POST", body: form });
+    const data = await res.json();
+    if (mine !== request) return;
+    if (!res.ok) throw new Error(data.error);
+    show(data.text);
+    if (data.text) say(`${data.lines} line${data.lines === 1 ? "" : "s"} read, ${Math.round(data.confidence * 100)}% sure.` +
+      (data.confidence < .85 ? " Check the text: this image was hard to read." : ""));
+  } catch (e) {
+    if (mine === request) { box.textContent = "The text in your photo will appear here."; say(e.message || "Couldn't reach the app. Is it still running?", true); }
+  }
+}
+$("file").onchange = e => { load(e.target.files[0]); e.target.value = ""; };
+$("drop").ondragover = e => { e.preventDefault(); $("drop").classList.add("over"); };
+$("drop").ondragleave = () => $("drop").classList.remove("over");
+$("drop").ondrop = e => { e.preventDefault(); $("drop").classList.remove("over"); load(e.dataTransfer.files[0]); };
+document.onpaste = e => { const f = [...e.clipboardData.files].find(f => f.type.startsWith("image/")); if (f) load(f); };
+addEventListener("pagehide", () => synth?.cancel());
+</script>
+</html>
